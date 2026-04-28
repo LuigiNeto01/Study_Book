@@ -19,6 +19,8 @@ node_modules/
 dist/
 **/dist/
 *.tsbuildinfo
+FrontEnd/vite.config.js
+FrontEnd/vite.config.d.ts
 
 # Runtime uploads
 BackEnd/uploads/*
