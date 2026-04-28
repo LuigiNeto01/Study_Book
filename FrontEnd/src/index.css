@@ -155,10 +155,11 @@ body {
   pointer-events: none;
   z-index: 0;
 }
-/* Glow-safe container — clips orbs, prevents horizontal scroll */
+/* Glow-safe container — clips orbs horizontally, allows vertical scroll */
 .glow-container {
   position: relative;
-  overflow: hidden;
+  overflow-x: hidden;  /* clips glow orbs that extend beyond width */
+  /* overflow-y is left to the element's own Tailwind classes */
 }
 
 /* ─── Bubble Entry Animations ────────────────────────────────────────────── */
