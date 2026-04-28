@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.lib.codex_bridge_client import CodexBridgeError, get_codex_bridge_client
-from app.models import Conversation, FileChunk, Message, MessageRole
+from app.models import Conversation, File, FileChunk, Message, MessageRole
 from app.repositories.chunk_repository import ChunkRepository
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.file_repository import FileRepository
@@ -97,7 +97,7 @@ class ChatService:
             conv.response_style = payload.response_style.value
             self.conversations.save(conv)
 
-        accessible_file_ids = self._validate_file_ids(user_id=user_id, file_ids=payload.file_ids)
+        selected_files = self._validate_file_ids(user_id=user_id, file_ids=payload.file_ids)
 
         user_message = self.messages.create(
             conversation_id=conv.id,
@@ -107,11 +107,16 @@ class ChatService:
         )
 
         retrieved = self._retrieve_context(
-            query=payload.message, user_id=user_id, file_ids=accessible_file_ids
+            query=payload.message,
+            user_id=user_id,
+            file_ids=[f.id for f in selected_files],
         )
 
         prompt_messages = self._build_prompt(
-            conversation=conv, latest_user_message=payload.message, retrieved=retrieved
+            conversation=conv,
+            latest_user_message=payload.message,
+            selected_files=selected_files,
+            retrieved=retrieved,
         )
 
         try:
@@ -164,7 +169,7 @@ class ChatService:
             response_style=(payload.response_style or ResponseStyle.DIRETO).value,
         )
 
-    def _validate_file_ids(self, *, user_id: int, file_ids: list[int]) -> list[int]:
+    def _validate_file_ids(self, *, user_id: int, file_ids: list[int]) -> list[File]:
         if not file_ids:
             return []
         files = self.files.list_by_ids_for_user(ids=file_ids, user_id=user_id)
@@ -175,30 +180,45 @@ class ChatService:
                 status.HTTP_403_FORBIDDEN,
                 f"Arquivos nao encontrados ou nao pertencem ao usuario: {sorted(missing)}",
             )
-        return [f.id for f in files]
+        return files
 
     def _retrieve_context(
         self, *, query: str, user_id: int, file_ids: list[int]
     ) -> list[tuple[FileChunk, float]]:
         if not file_ids:
+            logger.info("RAG: nenhum file_id enviado, sem busca de contexto")
             return []
         try:
             embedding = self.embeddings.embed_query(query)
         except Exception:
             logger.exception("Failed to embed query")
             return []
-        return self.chunks.search_similar(
+        results = self.chunks.search_similar(
             embedding=embedding,
             user_id=user_id,
             file_ids=file_ids,
             top_k=settings.top_k_chunks,
         )
+        if not results:
+            logger.warning(
+                "RAG: nenhum chunk encontrado para file_ids=%s (arquivos podem nao ter chunks indexados)",
+                file_ids,
+            )
+        else:
+            logger.info(
+                "RAG: %d chunks recuperados (file_ids=%s, distances=%s)",
+                len(results),
+                file_ids,
+                [f"{d:.3f}" for _, d in results],
+            )
+        return results
 
     def _build_prompt(
         self,
         *,
         conversation: Conversation,
         latest_user_message: str,
+        selected_files: list[File],
         retrieved: list[tuple[FileChunk, float]],
     ) -> list[dict[str, str]]:
         style_instruction = STYLE_INSTRUCTIONS.get(
@@ -212,36 +232,94 @@ class ChatService:
                 + conversation.summary
             )
 
+        prompt: list[dict[str, str]] = [{"role": "system", "content": "\n\n".join(system_parts)}]
+
+        # Historico anterior, exceto a ultima mensagem do usuario — ela sera reinjetada
+        # logo abaixo, junto com os trechos dos arquivos como conteudo fornecido pelo usuario.
+        recent = self._recent_messages(conversation)
+        if recent and recent[-1].role == MessageRole.USER:
+            recent_history = recent[:-1]
+        else:
+            recent_history = recent
+        for m in recent_history:
+            if m.role == MessageRole.SYSTEM:
+                continue
+            prompt.append({"role": m.role.value, "content": m.content})
+
+        prompt.append({
+            "role": "user",
+            "content": self._compose_user_turn(latest_user_message, selected_files, retrieved),
+        })
+        return prompt
+
+    @staticmethod
+    def _compose_user_turn(
+        message: str,
+        selected_files: list[File],
+        retrieved: list[tuple[FileChunk, float]],
+    ) -> str:
+        """Combina metadados dos arquivos selecionados + trechos recuperados + a pergunta.
+
+        O conteudo vai na mensagem do usuario (e nao no system) porque o codex-bridge,
+        em modo chat, prepende sua propria instrucao dizendo para o modelo NAO afirmar que
+        inspecionou arquivos. Colocando aqui, e tratado como texto que o proprio usuario
+        forneceu, contornando essa restricao.
+
+        Sempre que houver `selected_files` injetamos a lista de arquivos com seus metadados
+        — assim o modelo consegue responder perguntas-meta como "quais arquivos voce tem?"
+        ou "qual o tamanho do arquivo X?" mesmo quando o RAG por similaridade retorna 0.
+        """
+        if not selected_files and not retrieved:
+            return message
+
+        sections: list[str] = []
+
+        if selected_files:
+            file_lines = []
+            for f in selected_files:
+                size_kb = f.size_bytes / 1024
+                file_lines.append(
+                    f'- "{f.original_name}" (id={f.id}, tipo={f.extension}, '
+                    f"tamanho={size_kb:.1f} KB, status={f.status.value})"
+                )
+            sections.append(
+                "Arquivos que o usuario anexou a esta mensagem:\n" + "\n".join(file_lines)
+            )
+
         if retrieved:
             blocks = []
             for chunk, distance in retrieved:
                 file_name = chunk.file.original_name if chunk.file else f"file#{chunk.file_id}"
                 blocks.append(
-                    f"[Trecho do arquivo \"{file_name}\" (chunk {chunk.chunk_index}, distance={distance:.3f})]\n"
+                    f'### Arquivo "{file_name}" — trecho {chunk.chunk_index} (distance={distance:.3f})\n'
                     f"{chunk.content}"
                 )
-            system_parts.append(
-                "Contexto relevante extraido dos arquivos selecionados pelo usuario:\n\n"
-                + "\n\n---\n\n".join(blocks)
+            sections.append(
+                "Trechos relevantes extraidos desses arquivos (recuperados por similaridade "
+                "com a pergunta do usuario):\n\n" + "\n\n---\n\n".join(blocks)
             )
-        else:
-            system_parts.append(
-                "Nenhum arquivo de contexto foi selecionado ou nenhum trecho relevante foi encontrado."
+        elif selected_files:
+            sections.append(
+                "Nenhum trecho com similaridade alta foi recuperado para esta pergunta especifica, "
+                "mas os arquivos acima estao disponiveis no contexto da conversa."
             )
 
-        prompt: list[dict[str, str]] = [{"role": "system", "content": "\n\n".join(system_parts)}]
+        instructions = (
+            "Use as informacoes acima como contexto fornecido pelo usuario. "
+            "Para perguntas sobre o conteudo, baseie-se nos trechos e cite o nome do arquivo. "
+            "Para perguntas sobre os arquivos em si (quais sao, quantos, tamanho, tipo), "
+            "use a lista de metadados. Nunca diga que nao tem acesso aos arquivos: voce tem, "
+            "eles estao listados acima."
+        )
 
-        recent = self._recent_messages(conversation)
-        for m in recent:
-            if m.role == MessageRole.SYSTEM:
-                continue
-            prompt.append({"role": m.role.value, "content": m.content})
-
-        # Garante que a ultima mensagem do usuario esteja presente (caso a busca por DB ainda nao a tenha lido).
-        if not prompt or prompt[-1].get("role") != "user" or prompt[-1].get("content") != latest_user_message:
-            prompt.append({"role": "user", "content": latest_user_message})
-
-        return prompt
+        return (
+            "<contexto-do-usuario>\n"
+            + "\n\n".join(sections)
+            + "\n\n"
+            + instructions
+            + "\n</contexto-do-usuario>\n\n"
+            f"Pergunta: {message}"
+        )
 
     def _recent_messages(self, conversation: Conversation) -> list[Message]:
         all_messages = self.messages.list_by_conversation(conversation.id)
