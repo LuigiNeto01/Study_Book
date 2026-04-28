@@ -1,0 +1,14 @@
+# Overrides aplicados automaticamente pelo `docker compose up`.
+# Otimizado para desenvolvimento local: hot reload no backend e logs em DEBUG.
+# Em producao, use:  docker compose -f docker-compose.yml up -d --build
+
+services:
+  backend:
+    environment:
+      APP_ENV: development
+      LOG_LEVEL: DEBUG
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    volumes:
+      - ./BackEnd/app:/app/app
+      - ./BackEnd/migrations:/app/migrations
+      - uploads_data:/app/uploads
